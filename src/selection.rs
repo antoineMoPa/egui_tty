@@ -160,8 +160,8 @@ impl Pointer {
             .map_err(|error| Error::context("failed to apply the release", error))
     }
 
-    /// Whether the gesture that just ended moved at all. A press and release on one spot is
-    /// a click, which is what opens a link rather than selecting anything.
+    /// Whether Ghostty's selection gesture crossed into another cell.
+    #[cfg(test)]
     pub(crate) fn dragged(&self, terminal: &Terminal<'_, '_>) -> bool {
         self.gesture.dragged(terminal).unwrap_or(false)
     }

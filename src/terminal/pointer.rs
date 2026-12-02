@@ -27,17 +27,6 @@ impl Terminal {
         origin: egui::Pos2,
         cell_size: egui::Vec2,
     ) {
-        // A program that asked for mouse reporting reads clicks itself — claude and
-        // opencode move their cursor with them — so the pointer belongs to it, not to a
-        // selection. Shift held keeps the selection, the escape every terminal offers.
-        if self.reports_mouse() && !ui.input(|input| input.modifiers.shift) {
-            self.hovered_link = None;
-            self.pressed_link = None;
-            self.forward_mouse(ui, response, origin, cell_size);
-            return;
-        }
-        self.mouse_button_down = None;
-
         let (pointer_at, pressed, released, now) = ui.input(|input| {
             (
                 input.pointer.interact_pos(),
@@ -61,6 +50,27 @@ impl Terminal {
             }
             _ => None,
         };
+        // Links belong to the terminal even when the application reads the mouse.
+        // Decide ownership on the press and keep it through the release: a link drag
+        // must not leak a release to the application, nor steal an application drag
+        // that happens to cross a link. Shift still selects anywhere on the grid.
+        let starts_link = pressed && self.hovered_link.is_some();
+        if self.reports_mouse()
+            && !ui.input(|input| input.modifiers.shift)
+            && !self.pointer.dragging
+            && (self.mouse_button_down.is_some() || !starts_link)
+        {
+            if self.mouse_button_down.is_some() {
+                self.hovered_link = None;
+            }
+            if self.hovered_link.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            self.pressed_link = None;
+            self.forward_mouse(ui, response, origin, cell_size);
+            return;
+        }
+        self.mouse_button_down = None;
         if self.hovered_link.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -93,16 +103,21 @@ impl Terminal {
                 self.pressed_link = self.hovered_link.clone();
                 report(self.pointer.press(&self.emulator, cell, at, now));
             }
-        } else if self.pointer.dragging && released {
-            // A click that never moved is not a selection: it is how a link is opened.
-            let was_a_click = !self.pointer.dragged(&self.emulator);
+        }
+        // egui can deliver both halves of a quick click in one frame. Finish that
+        // gesture here even when the press above just started it.
+        if self.pointer.dragging && released {
+            // Ghostty selects by cells: even a one-pixel move across a cell boundary
+            // counts as a drag there. Use egui's click tolerance for opening links,
+            // just as other clickable widgets do, and leave real drags as selections.
+            let was_a_click = response.clicked();
             report(self.pointer.release(&self.emulator));
             if let Some(link) = self.pressed_link.take()
                 && was_a_click
             {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
             }
-        } else if self.pointer.dragging {
+        } else if self.pointer.dragging && !pressed {
             report(
                 self.pointer
                     .drag(&self.emulator, cell, at, geometry, rectangle),

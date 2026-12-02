@@ -28,7 +28,7 @@ impl Clicking {
     fn at(shown: &str) -> Self {
         let (writer, output) = mpsc::channel();
         let sent = Arc::new(Recorder::default());
-        let terminal = Terminal::new(TtyStream {
+        let mut terminal = Terminal::new(TtyStream {
             output,
             tty: sent.clone() as Arc<dyn Tty>,
         })
@@ -36,6 +36,9 @@ impl Clicking {
         writer
             .send(shown.as_bytes().to_vec())
             .expect("expected a listener");
+        // Load the fixture before ui() installs its asynchronous output forwarder.
+        // Otherwise the first click can race the frame that enables mouse reporting.
+        terminal.poll();
         let mut clicking = Self {
             _writer: writer,
             sent,
@@ -167,6 +170,128 @@ fn a_click_on_a_url_opens_it() {
     assert_eq!(
         clicking.frame(vec![button(at, false)]).as_deref(),
         Some("https://example.com/docs")
+    );
+}
+
+#[test]
+fn links_take_clicks_before_application_mouse_reporting() {
+    for shown in [
+        "https://example.com",
+        "\x1b]8;;https://example.com\x07labeled test\x1b]8;;\x07",
+    ] {
+        let mut clicking = Clicking::at(&format!(
+            "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h{shown}"
+        ));
+        let at = clicking.over(3, 0);
+        clicking.frame(vec![moved_to(at)]);
+        assert!(clicking.terminal.hovered_link.is_some());
+        clicking.sent.0.lock().unwrap().clear();
+        clicking.frame(vec![button(at, true)]);
+        clicking.frame(vec![]);
+        assert_eq!(
+            clicking.frame(vec![button(at, false)]).as_deref(),
+            Some("https://example.com")
+        );
+        assert!(
+            clicking.sent.0.lock().unwrap().is_empty(),
+            "the link gesture must not reach the application"
+        );
+    }
+}
+
+#[test]
+fn an_application_drag_across_a_link_keeps_its_release() {
+    let mut clicking = Clicking::at("\x1b[?1002;1006htext https://example.com");
+    let from = clicking.over(1, 0);
+    let to = clicking.over(10, 0);
+    clicking.frame(vec![moved_to(from), button(from, true)]);
+    clicking.frame(vec![moved_to(to)]);
+    assert_eq!(clicking.frame(vec![button(to, false)]), None);
+    let sent = clicking.sent.0.lock().unwrap();
+    let sent = String::from_utf8_lossy(&sent);
+    assert!(sent.contains("\x1b[<0;2;1M"), "{sent:?}");
+    assert!(sent.ends_with("\x1b[<0;11;1m"), "{sent:?}");
+}
+
+#[test]
+fn dragging_from_a_link_stays_in_the_terminal_with_mouse_reporting() {
+    let mut clicking = Clicking::at("\x1b[?1002;1006hhttps://example.com after");
+    let from = clicking.over(1, 0);
+    let to = clicking.over(23, 0);
+    clicking.frame(vec![moved_to(from), button(from, true)]);
+    clicking.frame(vec![moved_to(to)]);
+    assert_eq!(clicking.frame(vec![button(to, false)]), None);
+    assert!(clicking.sent.0.lock().unwrap().is_empty());
+    assert!(clicking.terminal.selected_text().is_some());
+}
+
+#[test]
+fn a_secondary_click_on_a_link_still_reaches_the_application() {
+    let mut clicking = Clicking::at("\x1b[?1002;1006hhttps://example.com");
+    let at = clicking.over(3, 0);
+    for pressed in [true, false] {
+        assert_eq!(
+            clicking.frame(vec![
+                moved_to(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }
+            ]),
+            None
+        );
+    }
+    let sent = clicking.sent.0.lock().unwrap();
+    let sent = String::from_utf8_lossy(&sent);
+    assert!(sent.contains("\x1b[<2;4;1M"), "{sent:?}");
+    assert!(sent.ends_with("\x1b[<2;4;1m"), "{sent:?}");
+}
+
+#[test]
+fn a_link_click_tolerates_small_pointer_motion() {
+    for shown in [
+        "https://example.com",
+        "\x1b]8;;https://example.com\x1b\\document\x1b]8;;\x1b\\",
+    ] {
+        let mut clicking = Clicking::at(shown);
+        // A tiny movement that crosses a character boundary is still a click.
+        let at = clicking.over(3, 0) + vec2(clicking.cell.x / 2.0 - 0.5, 0.0);
+        clicking.frame(vec![moved_to(at), button(at, true)]);
+        let to = at + vec2(1.0, 0.0);
+        clicking.frame(vec![moved_to(to)]);
+        assert_eq!(
+            clicking.frame(vec![button(to, false)]).as_deref(),
+            Some("https://example.com")
+        );
+    }
+}
+
+#[test]
+fn a_labeled_link_opens_after_frames_with_the_button_held() {
+    let url = "https://example.com/docs/example.html";
+    let mut clicking = Clicking::at(&format!("\x1b]8;;{url}\x1b\\document\x1b]8;;\x1b\\"));
+    let at = clicking.over(3, 0);
+    clicking.frame(vec![moved_to(at), button(at, true)]);
+    clicking.frame(vec![]);
+    clicking.frame(vec![]);
+    assert_eq!(
+        clicking.frame(vec![button(at, false)]).as_deref(),
+        Some(url)
+    );
+}
+
+#[test]
+fn a_labeled_link_opens_when_press_and_release_share_a_frame() {
+    let url = "https://example.com/docs/example.html";
+    let mut clicking = Clicking::at(&format!("\x1b]8;;{url}\x1b\\document\x1b]8;;\x1b\\"));
+    let at = clicking.over(3, 0);
+    assert_eq!(
+        clicking
+            .frame(vec![moved_to(at), button(at, true), button(at, false)])
+            .as_deref(),
+        Some(url)
     );
 }
 
