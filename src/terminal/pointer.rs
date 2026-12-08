@@ -45,9 +45,13 @@ impl Terminal {
 
         self.hovered_link = match (response.contains_pointer(), cell) {
             // A link is only worth looking for when nothing is being dragged over it.
-            (true, Some(cell)) if !self.pointer.dragging => {
-                links::link_at(&self.emulator, self.cols, cell.x, cell.y)
-            }
+            (true, Some(cell)) if !self.pointer.dragging => links::link_at_with_files(
+                &self.emulator,
+                self.cols,
+                cell.x,
+                cell.y,
+                self.file_link_root.as_deref(),
+            ),
             _ => None,
         };
         // Links belong to the terminal even when the application reads the mouse.
@@ -115,7 +119,10 @@ impl Terminal {
             if let Some(link) = self.pressed_link.take()
                 && was_a_click
             {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(&link.url));
+                match link.target {
+                    links::LinkTarget::File(file) => self.opened_file_link = Some(file),
+                    links::LinkTarget::Url(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                }
             }
         } else if self.pointer.dragging && !pressed {
             report(

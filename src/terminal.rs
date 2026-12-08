@@ -2,6 +2,7 @@
 //! back into terminal events.
 
 use std::{
+    path::PathBuf,
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -108,6 +109,8 @@ pub struct Terminal {
     /// back up. `hovered_link` is cleared for as long as a gesture is in progress — the press
     /// starts one — so the release has nothing left to open without this.
     pressed_link: Option<links::Link>,
+    file_link_root: Option<PathBuf>,
+    opened_file_link: Option<PathBuf>,
     /// The scheme the emulator's colors were last set for. Setting them is a whole palette's
     /// worth of work, so it happens when the scheme changes rather than every frame.
     colored_for: Option<ColorScheme>,
@@ -177,10 +180,22 @@ impl Terminal {
             mouse_button_down: None,
             hovered_link: None,
             pressed_link: None,
+            file_link_root: None,
+            opened_file_link: None,
             colored_for: None,
             emulator_colors: None,
             composing: String::new(),
         })
+    }
+
+    /// Enable click-to-open for printed file paths in a local project directory.
+    pub fn set_file_link_root(&mut self, root: Option<PathBuf>) {
+        self.file_link_root = root;
+    }
+
+    /// Take the printed project file selected by a link click.
+    pub fn take_opened_file_link(&mut self) -> Option<PathBuf> {
+        self.opened_file_link.take()
     }
 
     /// Name this terminal, which is what its "exited" notice ends up saying.

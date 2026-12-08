@@ -1,14 +1,19 @@
-//! Finding the URL under the pointer, so it can be underlined and opened.
+//! Finding the link under the pointer, so it can be underlined and opened.
 //!
 //! Two kinds of link end up on a terminal grid. A program can mark one explicitly with an
 //! OSC 8 escape, which Ghostty records against the cells it covers; far more often it just
 //! prints the URL as text, and the terminal is expected to notice. Both are looked for here,
-//! the explicit one first because it says exactly which cells it covers.
+//! the explicit one first because it says exactly which cells it covers. A host can also
+//! opt in to links for printed paths that resolve to files in its project.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use libghostty_vt::{
     Terminal,
+    screen::CellWide,
     terminal::{Point, PointCoordinate},
 };
 
@@ -20,14 +25,19 @@ const SCHEMES: &[&str] = &["https://", "http://", "file://", "ftp://"];
 /// the full stop, and one inside brackets should not swallow the closing bracket.
 const GIVEN_BACK: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '\'', '"'];
 
-/// A URL on the grid: the cells it covers, row by row, and where it points.
+/// A link on the grid, with its destination and the cells it covers on each row.
 ///
-/// A URL longer than the terminal is wide gets soft-wrapped onto the rows below, so one link
-/// can cover the tail of one row and the head of the next.
+/// A link can span multiple rows when the terminal or the application wraps it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Link {
     pub(crate) segments: Vec<Segment>,
-    pub(crate) url: String,
+    pub(crate) target: LinkTarget,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum LinkTarget {
+    Url(String),
+    File(PathBuf),
 }
 
 /// The run of a link's cells on one row of the viewport.
@@ -48,13 +58,26 @@ impl Link {
 }
 
 /// The link covering a cell of the viewport, if there is one.
+#[cfg(test)]
 pub(crate) fn link_at(terminal: &Terminal<'_, '_>, cols: u16, x: u16, y: u16) -> Option<Link> {
-    if x >= cols || cols == 0 {
+    link_at_with_files(terminal, cols, x, y, None)
+}
+
+pub(crate) fn link_at_with_files(
+    terminal: &Terminal<'_, '_>,
+    cols: u16,
+    x: u16,
+    y: u16,
+    file_root: Option<&Path>,
+) -> Option<Link> {
+    let rows = terminal.rows().ok()?;
+    if x >= cols || y >= rows {
         return None;
     }
-    let line = Line::around(terminal, cols, y);
-    let at = line.index_of(x, y);
-    marked_link_at(terminal, &line, at).or_else(|| printed_link_at(terminal, &line, at))
+    marked_link_at(terminal, cols, rows, x, y).or_else(|| {
+        let line = Line::around(terminal, cols, rows, y);
+        printed_link_at(terminal, &line, line.index_of(x, y), file_root)
+    })
 }
 
 /// The rows the program wrote as one line: the row under the pointer plus every row the
@@ -67,8 +90,7 @@ struct Line {
 }
 
 impl Line {
-    fn around(terminal: &Terminal<'_, '_>, cols: u16, y: u16) -> Self {
-        let screen_rows = terminal.rows().unwrap_or(y + 1).max(y + 1);
+    fn around(terminal: &Terminal<'_, '_>, cols: u16, screen_rows: u16, y: u16) -> Self {
         let mut first_row = y;
         while first_row > 0 && is_wrapped(terminal, first_row - 1) {
             first_row -= 1;
@@ -132,27 +154,71 @@ fn is_wrapped(terminal: &Terminal<'_, '_>, y: u16) -> bool {
         .unwrap_or(false)
 }
 
-/// A link the program marked with OSC 8. Its extent is however far the same URI runs.
-fn marked_link_at(terminal: &Terminal<'_, '_>, line: &Line, at: usize) -> Option<Link> {
-    let uri_at = |index: usize| {
-        let (x, y) = line.cell_of(index);
-        hyperlink_uri(terminal, x, y)
+/// Codex emits OSC 8 separately for each fragment it lays out across rows. Join matching
+/// destinations at adjacent row edges, allowing trailing blanks and continuation indentation.
+fn marked_link_at(
+    terminal: &Terminal<'_, '_>,
+    cols: u16,
+    rows: u16,
+    x: u16,
+    y: u16,
+) -> Option<Link> {
+    let url = hyperlink_uri(terminal, x, y)?;
+    let matches_link = |x, y| hyperlink_uri(terminal, x, y).as_deref() == Some(url.as_str());
+    let padding = |x, y| is_link_padding(terminal, x, y);
+    let segment_at = |x, row| {
+        let start = (0..x).rev().take_while(|&x| matches_link(x, row)).count() as u16;
+        let end = (x + 1..cols).take_while(|&x| matches_link(x, row)).count() as u16;
+        Segment {
+            row,
+            columns: x - start..x + 1 + end,
+        }
     };
-    let url = uri_at(at)?;
-
-    let mut start = at;
-    while start > 0 && uri_at(start - 1).as_deref() == Some(url.as_str()) {
-        start -= 1;
+    let mut segments = vec![segment_at(x, y)];
+    for row in (0..y).rev() {
+        let next = segments.last()?;
+        if (0..next.columns.start).any(|x| !padding(x, next.row)) {
+            break;
+        }
+        let Some(x) = (0..cols).rev().find(|&x| !padding(x, row)) else {
+            break;
+        };
+        if !matches_link(x, row) {
+            break;
+        }
+        segments.push(segment_at(x, row));
     }
-    let mut end = at + 1;
-    while end < line.len() && uri_at(end).as_deref() == Some(url.as_str()) {
-        end += 1;
+    segments.reverse();
+
+    for row in y + 1..rows {
+        let previous = segments.last()?;
+        if (previous.columns.end..cols).any(|x| !padding(x, previous.row)) {
+            break;
+        }
+        let Some(x) = (0..cols).find(|&x| !padding(x, row)) else {
+            break;
+        };
+        if !matches_link(x, row) {
+            break;
+        }
+        segments.push(segment_at(x, row));
     }
 
     Some(Link {
-        segments: line.segments(start..end),
-        url,
+        segments,
+        target: LinkTarget::Url(url),
     })
+}
+
+fn is_link_padding(terminal: &Terminal<'_, '_>, x: u16, y: u16) -> bool {
+    terminal
+        .grid_ref(Point::Viewport(PointCoordinate { x, y: u32::from(y) }))
+        .and_then(|grid_ref| grid_ref.cell())
+        .is_ok_and(|cell| {
+            matches!(cell.codepoint(), Ok(0 | 32))
+                && matches!(cell.has_hyperlink(), Ok(false))
+                && !matches!(cell.wide(), Ok(CellWide::SpacerTail))
+        })
 }
 
 fn hyperlink_uri(terminal: &Terminal<'_, '_>, x: u16, y: u16) -> Option<String> {
@@ -168,15 +234,61 @@ fn hyperlink_uri(terminal: &Terminal<'_, '_>, x: u16, y: u16) -> Option<String> 
     String::from_utf8(buffer[..written].to_vec()).ok()
 }
 
-/// A URL the program simply printed, found by reading the line back as text.
-fn printed_link_at(terminal: &Terminal<'_, '_>, line: &Line, at: usize) -> Option<Link> {
+/// A URL or local path the program printed, found by reading the line back as text.
+fn printed_link_at(
+    terminal: &Terminal<'_, '_>,
+    line: &Line,
+    at: usize,
+    file_root: Option<&Path>,
+) -> Option<Link> {
     let text = line_text(terminal, line);
-    let found = find_url(&text, at)?;
-
+    if let Some(found) = find_url(&text, at) {
+        return Some(Link {
+            target: LinkTarget::Url(text[found.clone()].iter().collect()),
+            segments: line.segments(found),
+        });
+    }
+    let (found, file) = find_project_file(&text, at, file_root?)?;
     Some(Link {
-        url: text[found.clone()].iter().collect(),
+        target: LinkTarget::File(file),
         segments: line.segments(found),
     })
+}
+
+/// Codex prints ordinary document links as labels followed by their paths. Only
+/// promote paths that resolve to an existing file inside the supplied project.
+fn find_project_file(row: &[char], at: usize, root: &Path) -> Option<(Range<usize>, PathBuf)> {
+    let separator = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '\'' | '"' | '`')
+    };
+    if separator(*row.get(at)?) {
+        return None;
+    }
+    let start = row[..at]
+        .iter()
+        .rposition(|&c| separator(c))
+        .map_or(0, |i| i + 1);
+    let mut end = at
+        + row[at..]
+            .iter()
+            .position(|&c| separator(c))
+            .unwrap_or(row.len() - at);
+    while end > start && GIVEN_BACK.contains(&row[end - 1]) {
+        end -= 1;
+    }
+    let span = start..end;
+    if !span.contains(&at) || !row[span.clone()].contains(&'/') {
+        return None;
+    }
+    let path: String = row[span.clone()].iter().collect();
+    if path.contains("://") {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let path = root.join(path).canonicalize().ok()?;
+    (path.starts_with(root) && path.is_file()).then_some((span, path))
 }
 
 /// The line as one char per cell, so a position along the line is an index of the text.
@@ -261,7 +373,10 @@ mod tests {
         let terminal = terminal_showing("go to https://example.com/docs for more");
 
         let link = link_at(&terminal, 60, 10, 0).expect("expected a link");
-        assert_eq!(link.url, "https://example.com/docs");
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/docs".to_string())
+        );
         assert_eq!(
             link.segments,
             vec![Segment {
@@ -284,7 +399,10 @@ mod tests {
         );
 
         let link = link_at(&terminal, 60, 6, 0).expect("expected a link");
-        assert_eq!(link.url, "https://example.com/deep");
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/deep".to_string())
+        );
         assert_eq!(
             link.columns_on(0),
             Some(4..14),
@@ -313,7 +431,11 @@ mod tests {
 
         for (x, y) in [(6, 0), (3, 1), (1, 2)] {
             let link = link_at(&terminal, 20, x, y).expect("expected a link");
-            assert_eq!(link.url, url, "from {x},{y}");
+            assert_eq!(
+                link.target,
+                LinkTarget::Url(url.to_string()),
+                "from {x},{y}"
+            );
             assert_eq!(
                 link.segments,
                 vec![
@@ -342,7 +464,10 @@ mod tests {
         );
 
         let link = link_at(&terminal, 20, 2, 1).expect("expected a link");
-        assert_eq!(link.url, "https://example.com/deep");
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/deep".to_string())
+        );
         assert_eq!(link.columns_on(0), Some(10..20));
         assert_eq!(link.columns_on(1), Some(0..8));
     }
@@ -353,7 +478,10 @@ mod tests {
         let terminal = narrow_terminal_showing("https://example.com/\r\nmore-text");
 
         let link = link_at(&terminal, 20, 3, 0).expect("expected a link");
-        assert_eq!(link.url, "https://example.com/");
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/".to_string())
+        );
         assert!(link_at(&terminal, 20, 3, 1).is_none());
     }
 

@@ -200,6 +200,40 @@ fn links_take_clicks_before_application_mouse_reporting() {
 }
 
 #[test]
+fn a_link_wrapped_by_the_application_highlights_and_opens_from_every_row() {
+    let url = "https://example.com/docs";
+    let marked = |label| format!("\x1b]8;;{url}\x07{label}\x1b]8;;\x07");
+    let mut clicking = Clicking::at(&format!(
+        "\x1b[?1002;1006hsee {}\r\n  {}\r\n  {} next\r\n  {}",
+        marked("first part"),
+        marked("second part"),
+        marked("last part"),
+        marked("separate link"),
+    ));
+
+    for (x, y) in [(5, 0), (4, 1), (4, 2)] {
+        let at = clicking.over(x, y);
+        clicking.frame(vec![moved_to(at)]);
+        let hovered = clicking.terminal.hovered_link.as_ref().unwrap();
+        assert_eq!(hovered.columns_on(0), Some(4..14));
+        assert_eq!(hovered.columns_on(1), Some(2..13));
+        assert_eq!(hovered.columns_on(2), Some(2..11));
+        assert_eq!(hovered.columns_on(3), None);
+        clicking.frame(vec![button(at, true)]);
+        assert_eq!(
+            clicking.frame(vec![button(at, false)]).as_deref(),
+            Some(url)
+        );
+        clicking.wait(1.0);
+    }
+
+    for (x, y) in [(14, 0), (1, 1)] {
+        clicking.frame(vec![moved_to(clicking.over(x, y))]);
+        assert!(clicking.terminal.hovered_link.is_none());
+    }
+}
+
+#[test]
 fn an_application_drag_across_a_link_keeps_its_release() {
     let mut clicking = Clicking::at("\x1b[?1002;1006htext https://example.com");
     let from = clicking.over(1, 0);
